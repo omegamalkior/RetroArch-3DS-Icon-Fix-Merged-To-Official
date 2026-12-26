@@ -34,6 +34,9 @@ typedef struct
    uint32_t pos;
 
    uint32_t playpos;
+   /* Frames left before the end of the last submitted block. A modulo
+    * cursor difference cannot distinguish a full ring from an underrun. */
+   uint32_t queued;
    bool nonblock;
    bool playing;
 } ctr_csnd_audio_t;
@@ -54,10 +57,12 @@ typedef struct
 static void ctr_csnd_audio_update_playpos(ctr_csnd_audio_t* ctr)
 {
    uint64_t current_tick   = svcGetSystemTick();
-   uint32_t samples_played = (current_tick - ctr->cpu_ticks_last)
+   uint64_t samples_played = (current_tick - ctr->cpu_ticks_last)
       / CTR_CSND_CPU_TICKS_PER_SAMPLE;
 
-   ctr->playpos   = (ctr->playpos + samples_played) & CTR_CSND_AUDIO_COUNT_MASK;
+   ctr->queued    = samples_played < ctr->queued
+                  ? (uint32_t)(ctr->queued - samples_played) : 0;
+   ctr->playpos   = (ctr->playpos + (uint32_t)samples_played) & CTR_CSND_AUDIO_COUNT_MASK;
    ctr->cpu_ticks_last += samples_played * CTR_CSND_CPU_TICKS_PER_SAMPLE;
 }
 
@@ -184,65 +189,110 @@ static ssize_t ctr_csnd_audio_write(void *data, const void *buf, size_t len)
 
    ctr_csnd_audio_update_playpos(ctr);
 
-   if (  (((ctr->playpos  - ctr->pos)     & CTR_CSND_AUDIO_COUNT_MASK) < (CTR_CSND_AUDIO_COUNT >> 2))
-      || (((ctr->pos      - ctr->playpos) & CTR_CSND_AUDIO_COUNT_MASK) < (CTR_CSND_AUDIO_COUNT >> 4))
-      || (((ctr->playpos  - ctr->pos)     & CTR_CSND_AUDIO_COUNT_MASK) < (len >> 2)))
+   if (!len)
+      return 0;
+
+   if (ctr->nonblock)
    {
-      if (ctr->nonblock)
-         ctr->pos = (ctr->playpos + (CTR_CSND_AUDIO_COUNT >> 1)) & CTR_CSND_AUDIO_COUNT_MASK;
-      else
+      /* Preserve the existing fast-forward policy. */
+      uint32_t gap = (ctr->playpos - ctr->pos) & CTR_CSND_AUDIO_COUNT_MASK;
+      if (gap < CTR_CSND_AUDIO_COUNT / 4 || gap < (len >> 2)
+            || ((ctr->pos - ctr->playpos) & CTR_CSND_AUDIO_COUNT_MASK)
+               < CTR_CSND_AUDIO_COUNT / 16)
+         ctr->pos = (ctr->playpos + CTR_CSND_AUDIO_COUNT / 2)
+                  & CTR_CSND_AUDIO_COUNT_MASK;
+      ctr->queued = (ctr->pos - ctr->playpos) & CTR_CSND_AUDIO_COUNT_MASK;
+   }
+   else
+   {
+      const uint32_t guard = CTR_CSND_AUDIO_COUNT / 16;
+      const uint32_t limit = CTR_CSND_AUDIO_COUNT - guard - (uint32_t)(len >> 2);
+      int laps = CTR_CSND_AUDIO_WAIT_LAPS;
+
+      /* Only queued sound can free space. Wait for the actual shortage
+       * instead of waiting for half a ring after falling behind. */
+      while (ctr->queued > limit)
       {
-         /* Wait while CSND plays this out, capped: a position that has
-          * stopped advancing never satisfies the test below, and the
-          * write then returns having written nothing. The one timed
-          * wait in the driver, and the only way: CSND offers no
-          * interrupt, event or callback, and it is the sound a 3DS
-          * without the DSP firmware has. */
-         int laps = CTR_CSND_AUDIO_WAIT_LAPS;
-         do
-         {
-            /* Computed, not guessed: how many samples must play
-             * before whichever half of the predicate below is
-             * unsatisfied can flip - the smaller of the two - over
-             * the fixed rate, floored at a millisecond. The cursor
-             * is the hardware's, nothing notifies, so a timed wait
-             * is the honest one, and svcSleepThread underneath is
-             * nanosecond-precise. */
-            uint32_t owed1 = ((CTR_CSND_AUDIO_COUNT >> 1)
-                  - (ctr->playpos - ctr->pos)) & CTR_CSND_AUDIO_COUNT_MASK;
-            uint32_t owed2 = ((CTR_CSND_AUDIO_COUNT >> 4)
-                  - (ctr->pos - ctr->playpos)) & CTR_CSND_AUDIO_COUNT_MASK;
-            uint32_t owed  = owed1 < owed2 ? owed1 : owed2;
-            uint32_t us    = (uint32_t)((uint64_t)owed * 1000000
-                     / CTR_CSND_AUDIO_RATE);
-            retro_sleep_us(us < 1000 ? 1000 : us);
-            ctr_csnd_audio_update_playpos(ctr);
-            if (--laps < 0)
-               return 0;
-         } while  (((ctr->playpos - ctr->pos) & CTR_CSND_AUDIO_COUNT_MASK) < (CTR_CSND_AUDIO_COUNT >> 1)
-               || (((ctr->pos - ctr->playpos) & CTR_CSND_AUDIO_COUNT_MASK) < (CTR_CSND_AUDIO_COUNT >> 4)));
+         uint32_t owed = ctr->queued - limit;
+         uint32_t us = (uint32_t)(((uint64_t)owed * 1000000
+                  + CTR_CSND_AUDIO_RATE - 1) / CTR_CSND_AUDIO_RATE);
+         if (--laps < 0)
+            return 0;
+         retro_sleep_us(us < 1000 ? 1000 : us);
+         ctr_csnd_audio_update_playpos(ctr);
+      }
+
+      /* Do not overwrite a live sample or wait for the reader to lap
+       * an empty queue. Leave the same safety margin on recovery. */
+      if (ctr->queued < guard)
+      {
+         ctr->queued = guard;
+         ctr->pos = (ctr->playpos + guard) & CTR_CSND_AUDIO_COUNT_MASK;
       }
    }
 
-   /* Each channel has one contiguous span, or two across the wrap.
-    * Deinterleave and flush the same span before advancing the cursor. */
-   remaining = len / CTR_CSND_AUDIO_FRAME_BYTES;
-   while (remaining)
    {
-      size_t i;
-      size_t span = CTR_CSND_AUDIO_COUNT - ctr->pos;
-      if (span > remaining)
-         span = remaining;
-      for (i = 0; i < span; i++)
+      uint32_t start  = ctr->pos;
+      uint32_t frames = (uint32_t)(len / CTR_CSND_AUDIO_FRAME_BYTES);
+      ctr->queued += frames;
+
+      /* Contiguous ring-span PCM deinterleave (upstream 44f74f82). */
+      remaining = frames;
+      while (remaining)
       {
-         ctr->l[ctr->pos + i] = src[i * 2];
-         ctr->r[ctr->pos + i] = src[i * 2 + 1];
+         size_t i;
+         size_t span = CTR_CSND_AUDIO_COUNT - ctr->pos;
+         if (span > remaining)
+            span = remaining;
+         for (i = 0; i < span; i++)
+         {
+            ctr->l[ctr->pos + i] = src[i * 2];
+            ctr->r[ctr->pos + i] = src[i * 2 + 1];
+         }
+         ctr->pos = (ctr->pos + (uint32_t)span) & CTR_CSND_AUDIO_COUNT_MASK;
+         src += span * 2;
+         remaining -= span;
       }
-      GSPGPU_FlushDataCache(ctr->l + ctr->pos, span * sizeof(int16_t));
-      GSPGPU_FlushDataCache(ctr->r + ctr->pos, span * sizeof(int16_t));
-      ctr->pos = (ctr->pos + span) & CTR_CSND_AUDIO_COUNT_MASK;
-      src += span * 2;
-      remaining -= span;
+
+      /* CSND loops even after the producer runs dry. Silence only
+       * unused space, leaving the live read head and queued PCM intact.
+       * Padding is not queued and can be overwritten by the next block. */
+      if (!ctr->nonblock && ctr->queued < CTR_CSND_AUDIO_COUNT * 15 / 16)
+      {
+         uint32_t pad   = CTR_CSND_AUDIO_COUNT * 15 / 16 - ctr->queued;
+         uint32_t first = CTR_CSND_AUDIO_COUNT - ctr->pos;
+         if (first > pad)
+            first = pad;
+         memset(ctr->l + ctr->pos, 0, first * sizeof(int16_t));
+         memset(ctr->r + ctr->pos, 0, first * sizeof(int16_t));
+         if (pad > first)
+         {
+            memset(ctr->l, 0, (pad - first) * sizeof(int16_t));
+            memset(ctr->r, 0, (pad - first) * sizeof(int16_t));
+         }
+         frames += pad;
+      }
+
+      /* Combine wrapped cache flushes for long spans (v7) to save GSP SVCs. */
+      if (frames >= CTR_CSND_AUDIO_COUNT / 2 &&
+            start + frames > CTR_CSND_AUDIO_COUNT)
+      {
+         GSPGPU_FlushDataCache(ctr->l, CTR_CSND_AUDIO_SIZE);
+         GSPGPU_FlushDataCache(ctr->r, CTR_CSND_AUDIO_SIZE);
+      }
+      else if (start + frames > CTR_CSND_AUDIO_COUNT)
+      {
+         uint32_t first = CTR_CSND_AUDIO_COUNT - start;
+         GSPGPU_FlushDataCache(ctr->l + start, first * sizeof(int16_t));
+         GSPGPU_FlushDataCache(ctr->l, (frames - first) * sizeof(int16_t));
+         GSPGPU_FlushDataCache(ctr->r + start, first * sizeof(int16_t));
+         GSPGPU_FlushDataCache(ctr->r, (frames - first) * sizeof(int16_t));
+      }
+      else
+      {
+         GSPGPU_FlushDataCache(ctr->l + start, frames * sizeof(int16_t));
+         GSPGPU_FlushDataCache(ctr->r + start, frames * sizeof(int16_t));
+      }
    }
 
    return len;
@@ -315,6 +365,14 @@ static size_t ctr_csnd_audio_write_avail(void *data)
    ctr_csnd_audio_t* ctr = (ctr_csnd_audio_t*)data;
 
    ctr_csnd_audio_update_playpos(ctr);
+   if (!ctr->nonblock)
+   {
+      uint32_t guard = CTR_CSND_AUDIO_COUNT / 16;
+      uint32_t used  = ctr->queued > guard ? ctr->queued : guard;
+      if (used + guard >= CTR_CSND_AUDIO_COUNT)
+         return 0;
+      return (CTR_CSND_AUDIO_COUNT - used - guard) * CTR_CSND_AUDIO_FRAME_BYTES;
+   }
    return ((ctr->playpos - ctr->pos) & CTR_CSND_AUDIO_COUNT_MASK)
          * CTR_CSND_AUDIO_FRAME_BYTES;
 }

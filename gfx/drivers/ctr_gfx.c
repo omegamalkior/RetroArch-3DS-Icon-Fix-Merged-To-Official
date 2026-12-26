@@ -280,6 +280,7 @@ typedef struct ctr_video
    bool state_capture_pending;
    bool bottom_check_idle;
    bool bottom_is_idle;
+   bool top_drawn_once;
    char state_date[CTR_STATE_DATE_SIZE];
 } ctr_video_t;
 
@@ -1730,6 +1731,7 @@ static void ctr_lcd_aptHook(APT_HookType hook, void* param)
 
    if (hook == APTHOOK_ONRESTORE)
    {
+      ctr->top_drawn_once = false;
       GPUCMD_SetBufferOffset(0);
       shaderProgramUse(&ctr->shader);
 
@@ -2635,6 +2637,9 @@ static bool ctr_frame(void* data, const void* frame,
       }
    }
 #endif
+   if (ctr->should_resize || ctr->menu_texture_enable || ctr->menu_texture_frame_enable)
+      ctr->top_drawn_once = false;
+
    if (ctr->vsync)
    {
       /* If we are running at the display refresh rate,
@@ -2682,6 +2687,36 @@ static bool ctr_frame(void* data, const void* frame,
    }
 
    ctr->vsync_event_pending = true;
+
+#ifndef CONSOLE_LOG
+   /* Fast skip on duped frames (frame == NULL): the active frontbuffer already
+    * displays the exact unchanged PS1 frame, so skip redundant 768 KB VRAM fill,
+    * PICA200 quad draw, and 384 KB DisplayTransfer on all 30 non-flip VSyncs/s. */
+   if (     !frame
+         && ctr->top_drawn_once
+         && !ctr->menu_texture_enable
+         && !ctr->menu_texture_frame_enable
+         && !ctr->should_resize
+         && !ctr->refresh_bottom_menu
+         && !ctr->bottom_live
+         && !ctr->bottom_ui
+         && !ctr->state_capture_pending
+         && (!msg || !*msg)
+#ifdef HAVE_GFX_WIDGETS
+         && !video_info->widgets_active
+#endif
+         && !video_info->statistics_show
+#ifdef HAVE_OVERLAY
+         && !(ctr->overlay_enabled && ctr->overlays)
+#endif
+      )
+   {
+      if (ctr_bottom_screen_enabled && (flags & RUNLOOP_FLAG_CORE_RUNNING)
+            && !ctr->bottom_is_idle && ctr->bottom_check_idle)
+         ctr_set_bottom_screen_idle(ctr);
+      return true;
+   }
+#endif
 
 #ifdef CONSOLE_LOG
    /* Internal counters/statistics
@@ -3101,6 +3136,8 @@ static bool ctr_frame(void* data, const void* frame,
    ctr->p3d_event_pending       = true;
    ctr->ppf_event_pending       = true;
    ctr->refresh_bottom_menu     = false;
+   if (frame && !ctr->menu_texture_enable)
+      ctr->top_drawn_once       = true;
 
    return true;
 }

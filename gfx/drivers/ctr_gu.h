@@ -172,8 +172,8 @@ static INLINE Result ctrGuCopyImage
    gxCommand[0]=0x03 | (queued? 0x01000000 : 0x0); /* CommandID */
    gxCommand[1]=(u32)src;
    gxCommand[2]=(u32)dst;
-   gxCommand[3]=dst_w&0xFF8;
-   gxCommand[4]=CTRGU_SIZE(src_w, src_h);
+   gxCommand[3]=CTRGU_SIZE(src_w, src_h);
+   gxCommand[4]=CTRGU_SIZE(dst_w&0xFF8, src_h);
    gxCommand[5]=(src_fmt << 8)|(dst_fmt << 12)
                 | ((src_is_tiled == dst_is_tiled)? CTRGU_DMA_CONVERT_NONE
                      : src_is_tiled? CTRGU_DMA_T_TO_L
@@ -195,8 +195,9 @@ static INLINE Result ctrGuDisplayTransfer
    gxCommand[0]=0x03 | (queued? 0x01000000 : 0x0); /* CommandID */
    gxCommand[1]=(u32)src;
    gxCommand[2]=(u32)dst;
-   gxCommand[3]=CTRGU_SIZE(dst_w, 0);
-   gxCommand[4]=CTRGU_SIZE(src_w, src_h);
+   int dst_h = (multisample_lvl == CTRGU_MULTISAMPLE_2x2) ? (src_h >> 1) : src_h;
+   gxCommand[3]=CTRGU_SIZE(src_w, src_h);
+   gxCommand[4]=CTRGU_SIZE(dst_w, dst_h);
    gxCommand[5]=(src_fmt << 8) | (dst_fmt << 12) | multisample_lvl;
    gxCommand[6]=gxCommand[7]=0x0;
 

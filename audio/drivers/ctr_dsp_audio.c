@@ -228,7 +228,7 @@ static void *ctr_dsp_audio_init(const char *device, unsigned rate, unsigned late
 
    ndspChnWaveBufAdd(ctr->channel, &ctr->dsp_buf);
 
-   ctr->pos = CTR_DSP_AUDIO_COUNT >> 4;
+   ctr->pos = CTR_DSP_AUDIO_COUNT >> 3;
    ctr->playing = true;
 
    ndspSetMasterVol(1.0);
@@ -286,7 +286,7 @@ static ssize_t ctr_dsp_audio_write(void *data, const void *buf, size_t len)
    len &= ~(size_t)3;
 
    {
-      const uint32_t margin = CTR_DSP_AUDIO_COUNT >> 4;
+      const uint32_t margin = CTR_DSP_AUDIO_COUNT >> 3;
       uint32_t frames       = (uint32_t)(len >> 2);
       uint32_t needed       = frames + margin;
       uint32_t queued       = (ctr->pos - sample_pos) & CTR_DSP_AUDIO_COUNT_MASK;
@@ -297,7 +297,7 @@ static ssize_t ctr_dsp_audio_write(void *data, const void *buf, size_t len)
 
       if (queued < margin)
       {
-         /* Reader caught up to writer: zero tiny gap and advance without sleeping */
+         /* Reader caught up to writer: zero gap and advance ahead of NDSP window */
          uint32_t gap   = margin - queued;
          uint32_t first = CTR_DSP_AUDIO_COUNT - ctr->pos;
          if (first > gap)
@@ -336,6 +336,18 @@ static ssize_t ctr_dsp_audio_write(void *data, const void *buf, size_t len)
                queued     = (ctr->pos - sample_pos) & CTR_DSP_AUDIO_COUNT_MASK;
                if (queued < margin)
                {
+                  uint32_t gap   = margin - queued;
+                  uint32_t first = CTR_DSP_AUDIO_COUNT - ctr->pos;
+                  if (first > gap)
+                     first = gap;
+                  memset(ctr->dsp_buf.data_pcm8 + (ctr->pos << 2), 0, first << 2);
+                  DSP_FlushDataCache(ctr->dsp_buf.data_pcm8 + (ctr->pos << 2), first << 2);
+                  if (gap > first)
+                  {
+                     uint32_t rem = gap - first;
+                     memset(ctr->dsp_buf.data_pcm8, 0, rem << 2);
+                     DSP_FlushDataCache(ctr->dsp_buf.data_pcm8, rem << 2);
+                  }
                   ctr->pos = (sample_pos + margin) & CTR_DSP_AUDIO_COUNT_MASK;
                   break;
                }
@@ -377,12 +389,12 @@ static size_t ctr_dsp_audio_write_begin(void *data, size_t len, void **region)
    size_t frames        = (len > CTR_DSP_AUDIO_SIZE / 2
          ? CTR_DSP_AUDIO_SIZE / 2 : len) >> 2;
    *region              = NULL;
-   /* Leave only the safety margin before the reader */
-   if (     gap <= (CTR_DSP_AUDIO_COUNT >> 4)
+   /* Leave only the safety margin (>= 256 samples > 160-sample NDSP frame) */
+   if (     gap <= (CTR_DSP_AUDIO_COUNT >> 3)
          || ((ctr->pos - sample_pos) & CTR_DSP_AUDIO_COUNT_MASK)
-            < (CTR_DSP_AUDIO_COUNT >> 4))
+            < (CTR_DSP_AUDIO_COUNT >> 3))
       return 0;
-   gap -= (CTR_DSP_AUDIO_COUNT >> 4);
+   gap -= (CTR_DSP_AUDIO_COUNT >> 3);
    if (frames > gap)
       frames = gap;
    if (frames > (size_t)(CTR_DSP_AUDIO_COUNT - ctr->pos))

@@ -83,9 +83,10 @@ else
 	HAVE_MENU = 1
 	HAVE_RGUI = 1
 	HAVE_7ZIP = 1
-ifneq ($(wildcard $(DEVKITPRO)/portlibs/3ds/lib/libz.a),)
-	HAVE_ZLIB = 1
+ifeq ($(wildcard $(DEVKITPRO)/portlibs/3ds/lib/libz.a),)
+	$(error Missing 3ds-zlib at $(DEVKITPRO)/portlibs/3ds/lib/libz.a — install 3ds-zlib so #RZIPv1# savestates link libz)
 endif
+	HAVE_ZLIB = 1
 	HAVE_LIBRETRODB = 1
 	HAVE_XMB = 1
 	HAVE_STATIC_VIDEO_FILTERS = 1

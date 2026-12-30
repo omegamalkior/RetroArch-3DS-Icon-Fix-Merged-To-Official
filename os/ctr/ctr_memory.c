@@ -117,12 +117,30 @@ void ctr_request_free_pages(u32 pages)
 
 void* _sbrk_r(struct _reent *ptr, ptrdiff_t incr)
 {
+   extern char* fake_heap_end;
    static u32 sbrk_top = 0;
    u32 tmp;
+   u32 heap_limit;
    int diff;
 
    if (!sbrk_top)
       sbrk_top = __heapBase;
+
+   /* Guard against growing past fake_heap_end or into 0x13000000+ where
+    * cores such as PCSX-ReARMed map fixed RAM/scratchpad via MEMOP_MAP. */
+   heap_limit = (u32)fake_heap_end;
+   if (!heap_limit || heap_limit > 0x13000000u)
+      heap_limit = 0x13000000u;
+
+   if (incr > 0)
+   {
+      u32 new_top = sbrk_top + (u32)incr;
+      if (new_top < sbrk_top || ((new_top + 0xFFFu) & ~0xFFFu) > heap_limit)
+      {
+         ptr->_errno = ENOMEM;
+         return (caddr_t) -1;
+      }
+   }
 
    diff = ((sbrk_top + incr + 0xFFF) & ~0xFFF)
       - (__heapBase + __heap_size);

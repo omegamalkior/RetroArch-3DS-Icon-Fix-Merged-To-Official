@@ -2637,7 +2637,15 @@ static bool ctr_frame(void* data, const void* frame,
       }
    }
 #endif
-   if (ctr->should_resize || ctr->menu_texture_enable || ctr->menu_texture_frame_enable)
+   bool top_has_ui = (msg && *msg) || video_info->statistics_show
+#ifdef HAVE_GFX_WIDGETS
+      || video_info->widgets_active
+#endif
+#ifdef HAVE_OVERLAY
+      || (ctr->overlay_enabled && ctr->overlays)
+#endif
+      ;
+   if (ctr->should_resize || ctr->menu_texture_enable || ctr->menu_texture_frame_enable || top_has_ui)
       ctr->top_drawn_once = false;
 
    if (ctr->vsync)
@@ -3136,7 +3144,7 @@ static bool ctr_frame(void* data, const void* frame,
    ctr->p3d_event_pending       = true;
    ctr->ppf_event_pending       = true;
    ctr->refresh_bottom_menu     = false;
-   if (frame && !ctr->menu_texture_enable)
+   if (frame && !ctr->menu_texture_enable && !ctr->menu_texture_frame_enable && !top_has_ui)
       ctr->top_drawn_once       = true;
 
    return true;

@@ -273,6 +273,21 @@ static void ctr_dsp_audio_free(void *data)
    (svcWaitSynchronization((ctr)->frame_event, (ns)) != 0)
 #endif
 
+static inline void ctr_dsp_audio_zero_gap(ctr_dsp_audio_t *ctr, uint32_t gap)
+{
+   uint32_t first = CTR_DSP_AUDIO_COUNT - ctr->pos;
+   if (first > gap)
+      first = gap;
+   memset(ctr->dsp_buf.data_pcm8 + (ctr->pos << 2), 0, first << 2);
+   DSP_FlushDataCache(ctr->dsp_buf.data_pcm8 + (ctr->pos << 2), first << 2);
+   if (gap > first)
+   {
+      uint32_t rem = gap - first;
+      memset(ctr->dsp_buf.data_pcm8, 0, rem << 2);
+      DSP_FlushDataCache(ctr->dsp_buf.data_pcm8, rem << 2);
+   }
+}
+
 static ssize_t ctr_dsp_audio_write(void *data, const void *buf, size_t len)
 {
    u32 pos;
@@ -298,18 +313,7 @@ static ssize_t ctr_dsp_audio_write(void *data, const void *buf, size_t len)
       if (queued < margin)
       {
          /* Reader caught up to writer: zero gap and advance ahead of NDSP window */
-         uint32_t gap   = margin - queued;
-         uint32_t first = CTR_DSP_AUDIO_COUNT - ctr->pos;
-         if (first > gap)
-            first = gap;
-         memset(ctr->dsp_buf.data_pcm8 + (ctr->pos << 2), 0, first << 2);
-         DSP_FlushDataCache(ctr->dsp_buf.data_pcm8 + (ctr->pos << 2), first << 2);
-         if (gap > first)
-         {
-            uint32_t rem = gap - first;
-            memset(ctr->dsp_buf.data_pcm8, 0, rem << 2);
-            DSP_FlushDataCache(ctr->dsp_buf.data_pcm8, rem << 2);
-         }
+         ctr_dsp_audio_zero_gap(ctr, margin - queued);
          ctr->pos   = (sample_pos + margin) & CTR_DSP_AUDIO_COUNT_MASK;
          free_space = (sample_pos - ctr->pos) & CTR_DSP_AUDIO_COUNT_MASK;
       }
@@ -336,18 +340,7 @@ static ssize_t ctr_dsp_audio_write(void *data, const void *buf, size_t len)
                queued     = (ctr->pos - sample_pos) & CTR_DSP_AUDIO_COUNT_MASK;
                if (queued < margin)
                {
-                  uint32_t gap   = margin - queued;
-                  uint32_t first = CTR_DSP_AUDIO_COUNT - ctr->pos;
-                  if (first > gap)
-                     first = gap;
-                  memset(ctr->dsp_buf.data_pcm8 + (ctr->pos << 2), 0, first << 2);
-                  DSP_FlushDataCache(ctr->dsp_buf.data_pcm8 + (ctr->pos << 2), first << 2);
-                  if (gap > first)
-                  {
-                     uint32_t rem = gap - first;
-                     memset(ctr->dsp_buf.data_pcm8, 0, rem << 2);
-                     DSP_FlushDataCache(ctr->dsp_buf.data_pcm8, rem << 2);
-                  }
+                  ctr_dsp_audio_zero_gap(ctr, margin - queued);
                   ctr->pos = (sample_pos + margin) & CTR_DSP_AUDIO_COUNT_MASK;
                   break;
                }

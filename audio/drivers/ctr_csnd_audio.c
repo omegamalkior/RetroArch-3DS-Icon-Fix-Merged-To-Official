@@ -134,8 +134,8 @@ static void *ctr_csnd_audio_init(const char *device, unsigned rate, unsigned lat
    ctr->pos                  = CTR_CSND_AUDIO_COUNT >> 3;
    ctr->silent_tail          = CTR_CSND_AUDIO_COUNT - (CTR_CSND_AUDIO_COUNT >> 3);
 
-   GSPGPU_FlushDataCache((void*)ctr->l_paddr, CTR_CSND_AUDIO_SIZE);
-   GSPGPU_FlushDataCache((void*)ctr->r_paddr, CTR_CSND_AUDIO_SIZE);
+   GSPGPU_FlushDataCache(ctr->l, CTR_CSND_AUDIO_SIZE);
+   GSPGPU_FlushDataCache(ctr->r, CTR_CSND_AUDIO_SIZE);
    csndPlaySound_custom(0x8, SOUND_LOOPMODE(CSND_LOOPMODE_NORMAL)| SOUND_FORMAT(CSND_ENCODING_PCM16),
                  1.0, -1.0, ctr->l, ctr->l, CTR_CSND_AUDIO_SIZE);
 
@@ -171,6 +171,25 @@ static void ctr_csnd_audio_free(void *data)
  * to advance before giving up on it. */
 #define CTR_CSND_AUDIO_WAIT_LAPS 2000
 
+static inline void ctr_csnd_audio_zero_gap(ctr_csnd_audio_t *ctr, uint32_t gap)
+{
+   uint32_t first = CTR_CSND_AUDIO_COUNT - ctr->pos;
+   if (first > gap)
+      first = gap;
+   memset(ctr->l + ctr->pos, 0, first * sizeof(int16_t));
+   memset(ctr->r + ctr->pos, 0, first * sizeof(int16_t));
+   GSPGPU_FlushDataCache(ctr->l + ctr->pos, first * sizeof(int16_t));
+   GSPGPU_FlushDataCache(ctr->r + ctr->pos, first * sizeof(int16_t));
+   if (gap > first)
+   {
+      uint32_t rem = gap - first;
+      memset(ctr->l, 0, rem * sizeof(int16_t));
+      memset(ctr->r, 0, rem * sizeof(int16_t));
+      GSPGPU_FlushDataCache(ctr->l, rem * sizeof(int16_t));
+      GSPGPU_FlushDataCache(ctr->r, rem * sizeof(int16_t));
+   }
+}
+
 static ssize_t ctr_csnd_audio_write(void *data, const void *buf, size_t len)
 {
    unsigned int i;
@@ -190,7 +209,7 @@ static ssize_t ctr_csnd_audio_write(void *data, const void *buf, size_t len)
     * A forward distance beyond that span would skip queued PCM. */
    if (!ctr->nonblock && len && ctr->silent_tail)
    {
-      uint32_t target = (ctr->playpos + (CTR_CSND_AUDIO_COUNT >> 4))
+      uint32_t target = (ctr->playpos + (CTR_CSND_AUDIO_COUNT >> 3))
             & CTR_CSND_AUDIO_COUNT_MASK;
       if (((target - ctr->pos) & CTR_CSND_AUDIO_COUNT_MASK) <= ctr->silent_tail)
          ctr->pos = target;
@@ -211,22 +230,7 @@ static ssize_t ctr_csnd_audio_write(void *data, const void *buf, size_t len)
       if (queued < margin)
       {
          /* Reader caught up to writer: zero gap and advance ahead of reader */
-         uint32_t gap   = margin - queued;
-         uint32_t first = CTR_CSND_AUDIO_COUNT - ctr->pos;
-         if (first > gap)
-            first = gap;
-         memset(ctr->l + ctr->pos, 0, first * sizeof(int16_t));
-         memset(ctr->r + ctr->pos, 0, first * sizeof(int16_t));
-         GSPGPU_FlushDataCache(ctr->l + ctr->pos, first * sizeof(int16_t));
-         GSPGPU_FlushDataCache(ctr->r + ctr->pos, first * sizeof(int16_t));
-         if (gap > first)
-         {
-            uint32_t rem = gap - first;
-            memset(ctr->l, 0, rem * sizeof(int16_t));
-            memset(ctr->r, 0, rem * sizeof(int16_t));
-            GSPGPU_FlushDataCache(ctr->l, rem * sizeof(int16_t));
-            GSPGPU_FlushDataCache(ctr->r, rem * sizeof(int16_t));
-         }
+         ctr_csnd_audio_zero_gap(ctr, margin - queued);
          ctr->pos   = (ctr->playpos + margin) & CTR_CSND_AUDIO_COUNT_MASK;
          free_space = (ctr->playpos - ctr->pos) & CTR_CSND_AUDIO_COUNT_MASK;
       }
@@ -247,22 +251,7 @@ static ssize_t ctr_csnd_audio_write(void *data, const void *buf, size_t len)
                queued = (ctr->pos - ctr->playpos) & CTR_CSND_AUDIO_COUNT_MASK;
                if (queued < margin)
                {
-                  uint32_t gap   = margin - queued;
-                  uint32_t first = CTR_CSND_AUDIO_COUNT - ctr->pos;
-                  if (first > gap)
-                     first = gap;
-                  memset(ctr->l + ctr->pos, 0, first * sizeof(int16_t));
-                  memset(ctr->r + ctr->pos, 0, first * sizeof(int16_t));
-                  GSPGPU_FlushDataCache(ctr->l + ctr->pos, first * sizeof(int16_t));
-                  GSPGPU_FlushDataCache(ctr->r + ctr->pos, first * sizeof(int16_t));
-                  if (gap > first)
-                  {
-                     uint32_t rem = gap - first;
-                     memset(ctr->l, 0, rem * sizeof(int16_t));
-                     memset(ctr->r, 0, rem * sizeof(int16_t));
-                     GSPGPU_FlushDataCache(ctr->l, rem * sizeof(int16_t));
-                     GSPGPU_FlushDataCache(ctr->r, rem * sizeof(int16_t));
-                  }
+                  ctr_csnd_audio_zero_gap(ctr, margin - queued);
                   ctr->pos = (ctr->playpos + margin) & CTR_CSND_AUDIO_COUNT_MASK;
                   break;
                }
@@ -293,7 +282,7 @@ static ssize_t ctr_csnd_audio_write(void *data, const void *buf, size_t len)
       uint32_t frames = (uint32_t)(len >> 2);
       /* Leave a second margin before the reader. Include silence in
        * the same cache flush, without counting it as submitted PCM. */
-      const uint32_t margin = CTR_CSND_AUDIO_COUNT >> 4;
+      const uint32_t margin = CTR_CSND_AUDIO_COUNT >> 3;
       uint32_t space = (ctr->playpos - start) & CTR_CSND_AUDIO_COUNT_MASK;
       if (!ctr->nonblock && frames && space >= frames + 2 * margin)
       {

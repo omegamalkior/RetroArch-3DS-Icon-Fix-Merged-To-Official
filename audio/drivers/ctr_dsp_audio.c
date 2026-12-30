@@ -329,7 +329,7 @@ static ssize_t ctr_dsp_audio_write(void *data, const void *buf, size_t len)
             {
                if (ctr_dsp_audio_frame_wait(ctr, CTR_DSP_AUDIO_STALL_TIMEOUT_NS))
                   return 0;
-               if (!aptMainLoop())
+               if (!threadGetCurrent() && !aptMainLoop())
                {
                   retroarch_main_quit();
                   return -1;

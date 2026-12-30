@@ -83,6 +83,9 @@ else
 	HAVE_MENU = 1
 	HAVE_RGUI = 1
 	HAVE_7ZIP = 1
+ifneq ($(wildcard $(DEVKITPRO)/portlibs/3ds/lib/libz.a),)
+	HAVE_ZLIB = 1
+endif
 	HAVE_LIBRETRODB = 1
 	HAVE_XMB = 1
 	HAVE_STATIC_VIDEO_FILTERS = 1
@@ -173,6 +176,10 @@ MAKEROM_ARGS_COMMON = -rsf $(APP_RSF) -exefslogo -elf $(TARGET).elf -icon $(TARG
 
 INCDIRS := -I$(CTRULIB)/include
 LIBDIRS := -L. -L$(CTRULIB)/lib
+ifeq ($(HAVE_ZLIB),1)
+	INCDIRS += -I$(DEVKITPRO)/portlibs/3ds/include
+	LIBDIRS += -L$(DEVKITPRO)/portlibs/3ds/lib
+endif
 
 ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -marm -mfpu=vfp -mtp=soft
 
@@ -227,7 +234,7 @@ else
   LIB_CORE_FULL += libretro_ctr.a
 endif
 
-LIBS	:= $(WHOLE_START) $(LIB_CORE) $(WHOLE_END) -lm
+LIBS	:= $(WHOLE_START) $(LIB_CORE) $(WHOLE_END) $(if $(filter 1,$(HAVE_ZLIB)),-lz,) -lm
 
 ifeq ($(DEBUG), 1)
 	LIBS	+= -lctrud
